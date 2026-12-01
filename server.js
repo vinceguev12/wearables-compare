@@ -4,6 +4,7 @@ const cookieParser = require('cookie-parser');
 const axios = require('axios');
 const crypto = require('crypto');
 const { pool, encrypt, decrypt } = require('./db');
+const { syncUser } = require('./sync');
 
 const app = express();
 const PORT = 3000;
@@ -65,12 +66,45 @@ async function saveConnection(userId, provider, t) {
   );
 }
 
+const refreshing = new Map(); // "userId:provider" -> in-flight refresh promise
+
+async function refreshToken(userId, provider, refreshTok) {
+  const p = PROVIDERS[provider];
+  const body = {
+    grant_type: 'refresh_token',
+    refresh_token: refreshTok,
+    client_id: p.clientId,
+    client_secret: p.clientSecret,
+  };
+  if (provider === 'whoop') body.scope = 'offline';
+
+  const { data } = await axios.post(p.tokenUrl, new URLSearchParams(body));
+  await saveConnection(userId, provider, data);
+  return data.access_token;
+}
+
 async function getAccessToken(userId, provider) {
   const { rows } = await pool.query(
-    'SELECT access_token_enc FROM connections WHERE user_id = $1 AND provider = $2',
+    `SELECT access_token_enc, refresh_token_enc, expires_at
+     FROM connections WHERE user_id = $1 AND provider = $2`,
     [userId, provider]
   );
-  return rows.length ? decrypt(rows[0].access_token_enc) : null;
+  if (!rows.length) return null;
+  const row = rows[0];
+
+  const stillValid =
+    row.expires_at && new Date(row.expires_at).getTime() - Date.now() > 5 * 60 * 1000;
+  if (stillValid) return decrypt(row.access_token_enc);
+  if (!row.refresh_token_enc) return null;
+
+  const key = `${userId}:${provider}`;
+  if (!refreshing.has(key)) {
+    const job = refreshToken(userId, provider, decrypt(row.refresh_token_enc)).finally(() =>
+      refreshing.delete(key)
+    );
+    refreshing.set(key, job);
+  }
+  return refreshing.get(key);
 }
 
 // ---------- pages ----------
@@ -100,7 +134,11 @@ app.get('/', wrap(async (req, res) => {
       : '<a href="/auth/whoop">Connect Whoop</a>'}</p>
     <p>Oura: ${connected.has('oura')
       ? '✅ connected — <a href="/oura/test">view data</a>'
-      : '<a href="/auth/oura">Connect Oura</a>'}</p>`);
+      : '<a href="/auth/oura">Connect Oura</a>'}</p>
+      <form method="POST" action="/sync"><button>Sync last 30 days</button></form>
+      <p><a href="/compare">Compare everyone</a></p>
+    `);
+      
 }));
 
 app.post('/login', wrap(async (req, res) => {
@@ -188,6 +226,86 @@ app.get('/oura/test', wrap(async (req, res) => {
     },
   });
   res.json(data);
+}));
+
+app.post('/sync', wrap(async (req, res) => {
+  const uid = currentUserId(req);
+  if (!uid) return res.redirect('/');
+  const result = await syncUser(uid, getAccessToken, 30);
+  res.json(result);
+}));
+
+// Metrics people can rank by. The column name comes from this fixed list,
+// never from user input, so the query below can't be injected into.
+const METRICS = {
+  hrv:   { label: 'HRV (ms)',        col: 'hrv_ms',        higherIsBetter: true,  fmt: (v) => v.toFixed(1) },
+  rhr:   { label: 'Resting HR (bpm)', col: 'resting_hr',   higherIsBetter: false, fmt: (v) => v.toFixed(1) },
+  sleep: { label: 'Sleep (hrs)',     col: 'sleep_seconds', higherIsBetter: true,  fmt: (v) => (v / 3600).toFixed(1) },
+  deep:  { label: 'Deep sleep (hrs)', col: 'deep_seconds', higherIsBetter: true,  fmt: (v) => (v / 3600).toFixed(1) },
+  rem:   { label: 'REM sleep (hrs)', col: 'rem_seconds',   higherIsBetter: true,  fmt: (v) => (v / 3600).toFixed(1) },
+};
+
+app.get('/compare', wrap(async (req, res) => {
+  if (!currentUserId(req)) return res.redirect('/');
+
+  const key = METRICS[req.query.metric] ? req.query.metric : 'hrv';
+  const m = METRICS[key];
+  const requested = parseInt(req.query.days, 10);
+  const days = [7, 14, 30].includes(requested) ? requested : 7;
+
+  const { rows } = await pool.query(
+    `SELECT u.display_name, d.provider, AVG(d.${m.col}) AS value, COUNT(d.${m.col}) AS n
+     FROM daily_metrics d
+     JOIN users u ON u.id = d.user_id
+     WHERE d.day >= CURRENT_DATE - $1::int AND d.${m.col} IS NOT NULL
+     GROUP BY u.id, u.display_name, d.provider
+     ORDER BY value ${m.higherIsBetter ? 'DESC' : 'ASC'}`,
+    [days]
+  );
+
+  const metricLinks = Object.entries(METRICS)
+    .map(([k, v]) =>
+      k === key ? `<b>${v.label}</b>` : `<a href="/compare?metric=${k}&days=${days}">${v.label}</a>`)
+    .join(' &nbsp;|&nbsp; ');
+
+  const dayLinks = [7, 14, 30]
+    .map((d) => (d === days ? `<b>${d} days</b>` : `<a href="/compare?metric=${key}&days=${d}">${d} days</a>`))
+    .join(' &nbsp;|&nbsp; ');
+
+  const body = rows.length
+    ? rows.map((r, i) => `
+        <tr>
+          <td>${i + 1}</td>
+          <td>${esc(r.display_name)}</td>
+          <td>${r.provider === 'whoop' ? 'Whoop' : 'Oura'}</td>
+          <td><b>${m.fmt(Number(r.value))}</b></td>
+          <td>${r.n}</td>
+        </tr>`).join('')
+    : '<tr><td colspan="5">No data yet. Connect a device and click Sync on the home page.</td></tr>';
+
+  res.send(`
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
+      table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
+      th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #ddd; }
+      th { background: #f5f5f5; }
+      .note { color: #666; font-size: 0.9rem; }
+    </style>
+    <p><a href="/">&larr; Home</a></p>
+    <h1>Leaderboard</h1>
+    <p>${metricLinks}</p>
+    <p>Average over the last: ${dayLinks}</p>
+    <table>
+      <tr><th>#</th><th>Name</th><th>Device</th><th>${m.label}</th><th>Days of data</th></tr>
+      ${body}
+    </table>
+    <p class="note">
+      ${m.higherIsBetter ? 'Higher is better.' : 'Lower is better.'}
+      Devices measure these differently: Whoop's resting HR comes from its recovery calculation, while Oura's is
+      its lowest reading during sleep, and the two sample HRV differently. Compare trends across people, and be
+      careful reading small gaps between a Whoop and an Oura user. Check "Days of data" before trusting an average.
+    </p>
+  `);
 }));
 
 // ---------- error handler ----------
