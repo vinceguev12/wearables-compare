@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Offline · FITD</title>
+<style>
+:root{--bg:#f4f5f8;--text:#16181d;--muted:#6b7280}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--text:#eceef2;--muted:#9aa3b2}}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,sans-serif;text-align:center;padding:24px}
+p{color:var(--muted)} button{padding:10px 18px;border:0;border-radius:10px;background:var(--text);color:var(--bg);font:inherit;cursor:pointer}
+</style></head>
+<body><div><h1>You're offline</h1><p>FITD needs a connection to load your latest stats.</p>
+<button onclick="location.reload()">Try again</button></div></body></html>

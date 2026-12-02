@@ -238,8 +238,16 @@ function page({ title, active, ctx, here = '/', body }) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#16181d">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="FITD">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <title>${esc(title)} · FITD</title>
 <style>${CSS}</style>
+<script>if('serviceWorker' in navigator){window.addEventListener('load',function(){navigator.serviceWorker.register('/sw.js').catch(function(){});});}</script>
 </head>
 <body>
 <header class="nav"><div class="nav-in"><span class="brand">FITD</span>${links}<span class="spacer"></span>${groups}<a class="link" href="/logout">Sign out</a></div></header>
@@ -256,8 +264,16 @@ function shell(title, inner) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#16181d">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="FITD">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <title>${esc(title)}</title>
 <style>${CSS}</style>
+<script>if('serviceWorker' in navigator){window.addEventListener('load',function(){navigator.serviceWorker.register('/sw.js').catch(function(){});});}</script>
 </head>
 <body>${inner}</body>
 </html>`;

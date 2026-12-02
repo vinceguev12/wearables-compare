@@ -10,8 +10,10 @@ const { getMostImproved, getStreaks } = require('./insights');
 const G = require('./groups');
 const registerPages = require('./pages');
 const { shell } = require('./ui');
+const registerPwa = require('./pwa');
 
 const app = express();
+registerPwa(app);
 app.set('trust proxy', 1);
 const PORT = 3000;
 const SECURE = process.env.NODE_ENV === 'production';
