@@ -7,12 +7,14 @@ const { pool, encrypt, decrypt } = require('./db');
 const { syncUser } = require('./sync');
 const cron = require('node-cron');
 const { getMostImproved, getStreaks } = require('./insights');
+const G = require('./groups');
 
 const app = express();
 const PORT = 3000;
 
 app.use(express.urlencoded({ extended: false }));
 app.use(cookieParser(process.env.SESSION_SECRET));
+const DEMO = false;
 
 const WHOOP_API = 'https://api.prod.whoop.com/developer/v2';
 const OURA_API = 'https://api.ouraring.com/v2/usercollection';
@@ -197,7 +199,11 @@ const METRICS = {
 };
 
 app.get('/compare', wrap(async (req, res) => {
-  if (!currentUserId(req)) return res.redirect('/');
+  const uid = currentUserId(req);
+  if (!uid) return res.redirect('/');
+  const ctx = await G.groupContext(uid, req.signedCookies.gid);
+  if (!ctx) return res.redirect('/');
+  const ids = ctx.ids;
 
   const key = METRICS[req.query.metric] ? req.query.metric : 'hrv';
   const m = METRICS[key];
@@ -210,10 +216,9 @@ app.get('/compare', wrap(async (req, res) => {
             COUNT(d.${m.col}) AS n
      FROM daily_metrics d
      JOIN users u ON u.id = d.user_id
-     WHERE d.day >= CURRENT_DATE - $1::int AND d.${m.col} IS NOT NULL
-     GROUP BY u.id, u.display_name, d.provider
+     WHERE d.day >= CURRENT_DATE - $1::int AND d.${m.col} IS NOT NULL AND d.user_id = ANY($2::int[])     GROUP BY u.id, u.display_name, d.provider
      ORDER BY value ${m.higherIsBetter ? 'DESC' : 'ASC'}`,
-    [days]
+    [days, ids]
   );
 
   const trend = await pool.query(
@@ -221,13 +226,12 @@ app.get('/compare', wrap(async (req, res) => {
             d.${m.col}::numeric / ${m.div} AS value
      FROM daily_metrics d
      JOIN users u ON u.id = d.user_id
-     WHERE d.day >= CURRENT_DATE - $1::int AND d.${m.col} IS NOT NULL
-     ORDER BY d.day`,
-    [days]
+     WHERE d.day >= CURRENT_DATE - $1::int AND d.${m.col} IS NOT NULL AND d.user_id = ANY($2::int[])     ORDER BY d.day`,
+    [days, ids]
   );
 
-  const latest = await pool.query(`SELECT to_char(MAX(day), 'YYYY-MM-DD') AS d FROM daily_metrics`);
-
+  const latest = await pool.query(
+    `SELECT to_char(MAX(day), 'YYYY-MM-DD') AS d FROM daily_metrics WHERE user_id = ANY($1::int[])`, [ids]);
   // Shape the data for Chart.js
   const label = (r) => `${r.display_name} (${r.provider === 'whoop' ? 'Whoop' : 'Oura'})`;
   const round = (v) => Number(Number(v).toFixed(2));
@@ -360,6 +364,7 @@ app.get('/compare', wrap(async (req, res) => {
     </style>
     <p><a href="/">&larr; Home</a> &nbsp;|&nbsp; <a href="/daily">Daily view</a></p>
     <h1>Leaderboard</h1>
+    ${groupBar(ctx, '/compare')}
     <div>${metricLinks}</div>
     <div>${dayLinks}</div>
     ${charts}
@@ -392,6 +397,12 @@ app.get('/join/:token', wrap(async (req, res) => {
     sameSite: 'lax',
     maxAge: 365 * 24 * 60 * 60 * 1000,
   });
+    const pending = req.signedCookies.pg;
+  if (pending) {
+    const g = await G.joinByToken(rows[0].id, pending);
+    if (g) res.cookie('gid', String(g.id), COOKIE_OPTS);
+    res.clearCookie('pg');
+  }
   res.redirect('/');
 }));
 
@@ -447,13 +458,17 @@ function ring({ value, max, label, color, display }) {
 }
 
 app.get('/daily', wrap(async (req, res) => {
-  if (!currentUserId(req)) return res.redirect('/');
+  const uid = currentUserId(req);
+  if (!uid) return res.redirect('/');
+  const ctx = await G.groupContext(uid, req.signedCookies.gid);
+  if (!ctx) return res.redirect('/');
+  const ids = ctx.ids;
 
   const key = METRICS[req.query.metric] ? req.query.metric : 'hrv';
   const m = METRICS[key];
 
-  const latestRes = await pool.query(`SELECT to_char(MAX(day), 'YYYY-MM-DD') AS d FROM daily_metrics`);
-  const latest = latestRes.rows[0].d;
+  const latestRes = await pool.query(
+    `SELECT to_char(MAX(day), 'YYYY-MM-DD') AS d FROM daily_metrics WHERE user_id = ANY($1::int[])`, [ids]);  const latest = latestRes.rows[0].d;
   if (!latest) return res.send('No data yet. <a href="/">Home</a>');
 
   const day = validDay(req.query.date) ? req.query.date : latest;
@@ -465,9 +480,9 @@ app.get('/daily', wrap(async (req, res) => {
             d.recovery_score, d.sleep_score, d.strain, d.activity_score
      FROM daily_metrics d
      JOIN users u ON u.id = d.user_id
-     WHERE d.day = $1::date
+     WHERE d.day = $1::date AND d.user_id = ANY($2::int[])
      ORDER BY u.display_name, d.provider`,
-    [day]
+    [day, ids]
   );
 
   // The selected metric for that day, plus each person's own prior-30-day average
@@ -480,8 +495,8 @@ app.get('/daily', wrap(async (req, res) => {
                 AND x.${m.col} IS NOT NULL)::numeric / ${m.div} AS baseline
      FROM daily_metrics d
      JOIN users u ON u.id = d.user_id
-     WHERE d.day = $1::date AND d.${m.col} IS NOT NULL`,
-    [day]
+     WHERE d.day = $1::date AND d.${m.col} IS NOT NULL AND d.user_id = ANY($2::int[])`,
+    [day, ids]
   );
 
   const dev = (p) => (p === 'whoop' ? 'Whoop' : 'Oura');
@@ -692,6 +707,7 @@ app.get('/daily', wrap(async (req, res) => {
     </style>
     <p><a href="/">&larr; Home</a> &nbsp;|&nbsp; <a href="/compare">Multi-day leaderboard</a></p>
     <h1>Daily comparison</h1>
+    ${groupBar(ctx, '/daily')}
     <div>${nav}</div>
     <div>${metricLinks}</div>
     ${ringsSection}
@@ -750,6 +766,13 @@ const SHELL_CSS = `
   .score.up { color: #1e7a45; }
   .score.down { color: #a33; }
   .streak { font-weight: 700; font-size: 1.1rem; white-space: nowrap; }
+  .pill { display: inline-block; padding: 6px 12px; margin: 0 6px 6px 0; border-radius: 999px;
+          background: #e8eaee; color: #333; text-decoration: none; font-size: .9rem; }
+  .pill.on { background: #1a1a1a; color: #fff; }
+  input[type=text] { padding: 9px 12px; border: 1px solid #d5d8de; border-radius: 10px;
+                     font: inherit; min-width: 0; flex: 1; }
+  .linkbox { width: 100%; }
+  .btn.danger { background: #fdeaea; color: #a33; }
 `;
 
 function shell(title, inner) {
@@ -784,10 +807,10 @@ function scoreRings(r) {
 app.get('/', wrap(async (req, res) => {
   const uid = currentUserId(req);
   if (!uid) {
-    return res.send(shell('FITTED', `
+    return res.send(shell('FITD', `
       <div class="wrap">
         <div class="card center">
-          <h1>FITTED</h1>
+          <h1>FITD</h1>
           <p class="muted">This app is invite-only. Ask the person who invited you for your personal link.</p>
         </div>
       </div>`));
@@ -810,7 +833,22 @@ app.get('/', wrap(async (req, res) => {
     [uid]
   );
 
-    const [improved, streaks] = await Promise.all([getMostImproved(), getStreaks()]);
+      const ctx = await G.groupContext(uid, req.signedCookies.gid);
+  const [improved, streaks] = await Promise.all([getMostImproved(ctx.ids), getStreaks(ctx.ids)]);
+
+  const groupList = ctx.groups
+    .map((g) => `
+      <div class="row item">
+        <div>
+          <b>${esc(g.name)}</b>${g.id === ctx.current.id ? ' <span class="badge">Active</span>' : ''}
+          <div class="muted small">${g.member_count} ${g.member_count === 1 ? 'person' : 'people'}</div>
+        </div>
+        <div>
+          ${g.id === ctx.current.id ? '' : `<a class="btn secondary" href="/g/${g.id}?next=/">Switch</a>`}
+          <a class="btn secondary" href="/groups/${g.id}">Manage</a>
+        </div>
+      </div>`)
+    .join('');
 
   const dev = (p) => (p === 'whoop' ? 'Whoop' : 'Oura');
   const medals = ['🥇', '🥈', '🥉'];
@@ -890,10 +928,10 @@ app.get('/', wrap(async (req, res) => {
       </div>`)
     .join('');
 
-  res.send(shell('FITTED', `
+  res.send(shell('FITD', `
     <div class="wrap">
       <div class="topbar">
-        <span class="brand">FITTED</span>
+        <span class="brand">FITD</span>
         <a href="/logout">Sign out</a>
       </div>
       <h1>Hi, ${esc(u.rows[0].display_name)}</h1>
@@ -905,7 +943,17 @@ app.get('/', wrap(async (req, res) => {
         ${deviceCard('oura', 'Oura', 'Readiness, sleep and activity from your Oura ring.')}
       </div>
       ${syncCard}
-            <h2 class="section">This week</h2>
+      <h2 class="section">Your groups</h2>
+      <div class="card">
+        ${groupList}
+        ${DEMO ? '' : `
+        <form method="POST" action="/groups" class="row" style="margin-top:.75rem">
+          <input type="text" name="name" placeholder="New group name" maxlength="40" required>
+          <button class="btn secondary">Create group</button>
+        </form>`}
+      </div>
+
+      <h2 class="section">This week &middot; ${esc(ctx.current.name)}</h2>
       <div class="grid">
         <div class="card">
           <h2>Most improved</h2>
@@ -939,6 +987,171 @@ app.post('/sync', wrap(async (req, res) => {
   const failed = Object.values(result).some((v) => String(v).startsWith('error'));
   res.redirect('/?sync=' + (failed ? 'error' : 'ok'));
 }));
+
+const COOKIE_OPTS = { signed: true, httpOnly: true, sameSite: 'lax', maxAge: 365 * 24 * 60 * 60 * 1000 };
+const NEXT_OK = new Set(['/', '/compare', '/daily']); // where the group switcher may redirect
+const baseUrl = (req) => process.env.BASE_URL || `${req.protocol}://${req.get('host')}`;
+
+const noticePage = (res, status, title, text) =>
+  res.status(status).send(shell(title, `
+    <div class="wrap"><div class="card center">
+      <h1>${esc(title)}</h1><p class="muted">${esc(text)}</p>
+      <a class="btn" href="/">Home</a>
+    </div></div>`));
+
+// Group switcher shown at the top of the comparison pages
+function groupBar(ctx, here) {
+  const manage = `<a class="pill" href="/groups/${ctx.current.id}">Manage</a>`;
+  if (ctx.groups.length < 2) {
+    return `<p style="color:#666;font-size:.9rem">Group: <b>${esc(ctx.current.name)}</b> &middot;
+            <a href="/groups/${ctx.current.id}">Manage</a></p>`;
+  }
+  return `<div>${ctx.groups
+    .map((g) =>
+      g.id === ctx.current.id
+        ? `<span class="pill on">${esc(g.name)}</span>`
+        : `<a class="pill" href="/g/${g.id}?next=${encodeURIComponent(here)}">${esc(g.name)}</a>`)
+    .join('')}${manage}</div>`;
+}
+
+// Switch the active group
+app.get('/g/:id', wrap(async (req, res) => {
+  const uid = currentUserId(req);
+  if (!uid) return res.redirect('/');
+  const gid = parseInt(req.params.id, 10);
+  if (Number.isInteger(gid) && (await G.getGroupFor(uid, gid))) {
+    res.cookie('gid', String(gid), COOKIE_OPTS);
+  }
+  res.redirect(NEXT_OK.has(req.query.next) ? req.query.next : '/');
+}));
+
+// Existing account joins through a group link
+app.get('/join-group/:token', wrap(async (req, res) => {
+  const uid = currentUserId(req);
+  if (!uid) {
+    // Remember the group, finish joining after they open their personal link
+    res.cookie('pg', req.params.token, { signed: true, httpOnly: true, sameSite: 'lax', maxAge: 60 * 60 * 1000 });
+    return res.send(shell('Join a group', `
+      <div class="wrap"><div class="card center">
+        <h1>Almost there</h1>
+        <p class="muted">Open your personal sign-in link to finish joining. You'll be added to the group
+        automatically. If you don't have a personal link yet, ask the person who invited you.</p>
+      </div></div>`));
+  }
+  const g = await G.joinByToken(uid, req.params.token);
+  if (!g) return noticePage(res, 404, 'Invalid link', 'This group link is no longer valid.');
+  res.cookie('gid', String(g.id), COOKIE_OPTS);
+  res.redirect('/');
+}));
+
+app.post('/groups', wrap(async (req, res) => {
+  const uid = currentUserId(req);
+  if (!uid) return res.redirect('/');
+  const id = await G.createGroup(uid, req.body.name);
+  if (!id) return noticePage(res, 400, 'Group limit reached', 'You have reached the maximum number of groups.');
+  res.cookie('gid', String(id), COOKIE_OPTS);
+  res.redirect('/groups/' + id);
+}));
+
+app.get('/groups/:id', wrap(async (req, res) => {
+  const uid = currentUserId(req);
+  if (!uid) return res.redirect('/');
+  const gid = parseInt(req.params.id, 10);
+  const group = Number.isInteger(gid) ? await G.getGroupFor(uid, gid) : null;
+  if (!group) return noticePage(res, 404, 'Not found', 'That group does not exist, or you are not in it.');
+
+  const members = await G.groupMembers(gid);
+  const isCreator = group.creator_id === uid;
+  const link = `${baseUrl(req)}/join-group/${group.invite_token}`;
+
+  const memberRows = members
+    .map((m) => `
+      <div class="row item">
+        <div>
+          <b>${esc(m.display_name)}</b>
+          ${m.id === group.creator_id ? '<span class="badge">Creator</span>' : ''}
+          ${m.id === uid ? '<span class="badge">You</span>' : ''}
+          <div class="muted small">${m.has_device ? 'Device connected' : 'No device connected yet'}</div>
+        </div>
+        ${isCreator && m.id !== uid && !DEMO ? `
+          <form method="POST" action="/groups/${gid}/remove" onsubmit="return confirm('Remove this person from the group?')">
+            <input type="hidden" name="user_id" value="${m.id}">
+            <button class="btn secondary">Remove</button>
+          </form>` : ''}
+      </div>`)
+    .join('');
+
+  const creatorTools = isCreator && !DEMO ? `
+    <div class="card">
+      <h2>Invite someone who already has an account</h2>
+      <p class="muted">Send them this link. If they aren't signed in, they'll open their personal link first and
+      join automatically.</p>
+      <input type="text" class="linkbox" readonly value="${esc(link)}" onclick="this.select()">
+      <form method="POST" action="/groups/${gid}/rotate" style="margin-top:.6rem">
+        <button class="btn secondary">Make a new link</button>
+      </form>
+    </div>
+    <div class="card">
+      <h2>Add someone new</h2>
+      <p class="muted">Creates their account and adds them here. You'll get one link to send them.</p>
+      <form method="POST" action="/groups/${gid}/add" class="row">
+        <input type="text" name="name" placeholder="Their name" maxlength="50" required>
+        <button class="btn">Add</button>
+      </form>
+    </div>` : '';
+
+  const leaveOrDelete = DEMO ? '' : isCreator
+    ? `<form method="POST" action="/groups/${gid}/delete" onsubmit="return confirm('Delete this group for everyone?')">
+         <button class="btn danger">Delete group</button></form>`
+    : `<form method="POST" action="/groups/${gid}/leave" onsubmit="return confirm('Leave this group?')">
+         <button class="btn danger">Leave group</button></form>`;
+
+  res.send(shell(group.name, `
+    <div class="wrap">
+      <div class="topbar"><a href="/">&larr; Home</a></div>
+      <h1>${esc(group.name)}</h1>
+      <p class="muted">Everyone in this group can see each other's stats. Leaving a group hides your stats
+      from it but doesn't delete your data.</p>
+      <h2 class="section">Members</h2>
+      <div class="card">${memberRows}</div>
+      ${creatorTools}
+      ${leaveOrDelete}
+    </div>`));
+}));
+
+// Creator adds a brand-new person; shows their personal link once
+app.post('/groups/:id/add', wrap(async (req, res) => {
+  const uid = currentUserId(req);
+  if (!uid) return res.redirect('/');
+  const gid = parseInt(req.params.id, 10);
+  const result = Number.isInteger(gid) ? await G.addNewPerson(uid, gid, req.body.name) : { error: 'Not found.' };
+  if (result.error) return noticePage(res, 400, 'Could not add person', result.error);
+
+  const link = `${baseUrl(req)}/join/${result.token}`;
+  res.send(shell('Person added', `
+    <div class="wrap"><div class="card">
+      <h1>${esc(result.name)} is in the group</h1>
+      <p class="muted">Send them this link privately. It signs them in and puts them in the group. Treat it like a
+      password: anyone with it can act as them. After signing in, they should connect their own devices from
+      their own phone or computer.</p>
+      <input type="text" class="linkbox" readonly value="${esc(link)}" onclick="this.select()">
+      <p style="margin-top:1rem"><a class="btn" href="/groups/${gid}">Back to the group</a></p>
+    </div></div>`));
+}));
+
+const groupAction = (fn, after) =>
+  wrap(async (req, res) => {
+    const uid = currentUserId(req);
+    const gid = parseInt(req.params.id, 10);
+    if (!uid || !Number.isInteger(gid)) return res.redirect('/');
+    await fn(uid, gid, req);
+    res.redirect(after(gid));
+  });
+
+app.post('/groups/:id/rotate', groupAction((uid, gid) => G.rotateInvite(uid, gid), (gid) => '/groups/' + gid));
+app.post('/groups/:id/remove', groupAction((uid, gid, req) => G.removeMember(uid, gid, parseInt(req.body.user_id, 10)), (gid) => '/groups/' + gid));
+app.post('/groups/:id/leave', groupAction((uid, gid) => G.leaveGroup(uid, gid), () => '/'));
+app.post('/groups/:id/delete', groupAction((uid, gid) => G.deleteGroup(uid, gid), () => '/'));
 
 // ---------- error handler ----------
 app.use((err, req, res, next) => {

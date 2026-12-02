@@ -43,21 +43,20 @@ function computeImprovements(rows) {
     .sort((a, b) => b.score - a.score);
 }
 
-async function getMostImproved() {
-  // Recent = last 7 days. Baseline = the 30 days before that.
-  // Needs at least 4 recent days and 10 baseline days to count.
-  const { rows } = await getPool().query(`
+async function getMostImproved(userIds) {
+  const { rows } = await getPool().query(
+    `
     WITH recent AS (
       SELECT user_id, provider, AVG(hrv_ms) AS hrv, AVG(resting_hr) AS rhr,
              AVG(sleep_seconds) AS slp, COUNT(*) AS n
       FROM daily_metrics
-      WHERE day > CURRENT_DATE - 7 AND day <= CURRENT_DATE
+      WHERE day > CURRENT_DATE - 7 AND day <= CURRENT_DATE AND user_id = ANY($1::int[])
       GROUP BY user_id, provider
     ), base AS (
       SELECT user_id, provider, AVG(hrv_ms) AS hrv, AVG(resting_hr) AS rhr,
              AVG(sleep_seconds) AS slp, COUNT(*) AS n
       FROM daily_metrics
-      WHERE day > CURRENT_DATE - 37 AND day <= CURRENT_DATE - 7
+      WHERE day > CURRENT_DATE - 37 AND day <= CURRENT_DATE - 7 AND user_id = ANY($1::int[])
       GROUP BY user_id, provider
     )
     SELECT r.user_id, u.display_name, r.provider,
@@ -67,7 +66,9 @@ async function getMostImproved() {
     FROM recent r
     JOIN base b ON b.user_id = r.user_id AND b.provider = r.provider
     JOIN users u ON u.id = r.user_id
-    WHERE r.n >= 4 AND b.n >= 10`);
+    WHERE r.n >= 4 AND b.n >= 10`,
+    [userIds]
+  );
   return computeImprovements(rows);
 }
 
@@ -102,13 +103,17 @@ function bestStreak(dayMap, ok) {
   return best;
 }
 
-async function getStreaks() {
-  const { rows } = await getPool().query(`
+async function getStreaks(userIds) {
+  const { rows } = await getPool().query(
+    `
     SELECT d.user_id, u.display_name, d.provider,
            to_char(d.day, 'YYYY-MM-DD') AS day, d.sleep_seconds
     FROM daily_metrics d
     JOIN users u ON u.id = d.user_id
-    WHERE d.day >= CURRENT_DATE - 120 AND d.sleep_seconds IS NOT NULL`);
+    WHERE d.day >= CURRENT_DATE - 120 AND d.sleep_seconds IS NOT NULL
+      AND d.user_id = ANY($1::int[])`,
+    [userIds]
+  );
 
   const groups = new Map();
   for (const r of rows) {
