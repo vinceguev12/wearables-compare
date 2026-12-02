@@ -5,6 +5,7 @@ const axios = require('axios');
 const crypto = require('crypto');
 const { pool, encrypt, decrypt } = require('./db');
 const { syncUser } = require('./sync');
+const cron = require('node-cron');
 
 const app = express();
 const PORT = 3000;
@@ -110,13 +111,10 @@ async function getAccessToken(userId, provider) {
 // ---------- pages ----------
 app.get('/', wrap(async (req, res) => {
   const uid = currentUserId(req);
-  if (!uid) {
+    if (!uid) {
     return res.send(`
       <h1>Wearables Compare</h1>
-      <form method="POST" action="/login">
-        <input name="name" placeholder="Your name" required maxlength="50">
-        <button>Start</button>
-      </form>`);
+      <p>This app is invite-only. Ask the person who invited you for your personal link.</p>`);
   }
 
   const u = await pool.query('SELECT display_name FROM users WHERE id = $1', [uid]);
@@ -141,21 +139,7 @@ app.get('/', wrap(async (req, res) => {
       
 }));
 
-app.post('/login', wrap(async (req, res) => {
-  const name = (req.body.name || '').trim().slice(0, 50);
-  if (!name) return res.redirect('/');
-  const { rows } = await pool.query(
-    'INSERT INTO users (display_name) VALUES ($1) RETURNING id',
-    [name]
-  );
-  res.cookie('uid', String(rows[0].id), {
-    signed: true,
-    httpOnly: true,
-    sameSite: 'lax',
-    maxAge: 365 * 24 * 60 * 60 * 1000,
-  });
-  res.redirect('/');
-}));
+
 
 // ---------- oauth ----------
 app.get('/auth/:provider', (req, res) => {
@@ -235,14 +219,13 @@ app.post('/sync', wrap(async (req, res) => {
   res.json(result);
 }));
 
-// Metrics people can rank by. The column name comes from this fixed list,
-// never from user input, so the query below can't be injected into.
+// Fixed list: column names come from here, never from user input.
 const METRICS = {
-  hrv:   { label: 'HRV (ms)',        col: 'hrv_ms',        higherIsBetter: true,  fmt: (v) => v.toFixed(1) },
-  rhr:   { label: 'Resting HR (bpm)', col: 'resting_hr',   higherIsBetter: false, fmt: (v) => v.toFixed(1) },
-  sleep: { label: 'Sleep (hrs)',     col: 'sleep_seconds', higherIsBetter: true,  fmt: (v) => (v / 3600).toFixed(1) },
-  deep:  { label: 'Deep sleep (hrs)', col: 'deep_seconds', higherIsBetter: true,  fmt: (v) => (v / 3600).toFixed(1) },
-  rem:   { label: 'REM sleep (hrs)', col: 'rem_seconds',   higherIsBetter: true,  fmt: (v) => (v / 3600).toFixed(1) },
+  hrv:   { label: 'HRV (ms)',         col: 'hrv_ms',        div: 1,    higherIsBetter: true  },
+  rhr:   { label: 'Resting HR (bpm)', col: 'resting_hr',    div: 1,    higherIsBetter: false },
+  sleep: { label: 'Sleep (hrs)',      col: 'sleep_seconds', div: 3600, higherIsBetter: true  },
+  deep:  { label: 'Deep sleep (hrs)', col: 'deep_seconds',  div: 3600, higherIsBetter: true  },
+  rem:   { label: 'REM sleep (hrs)',  col: 'rem_seconds',   div: 3600, higherIsBetter: true  },
 };
 
 app.get('/compare', wrap(async (req, res) => {
@@ -253,8 +236,10 @@ app.get('/compare', wrap(async (req, res) => {
   const requested = parseInt(req.query.days, 10);
   const days = [7, 14, 30].includes(requested) ? requested : 7;
 
-  const { rows } = await pool.query(
-    `SELECT u.display_name, d.provider, AVG(d.${m.col}) AS value, COUNT(d.${m.col}) AS n
+  const board = await pool.query(
+    `SELECT u.display_name, d.provider,
+            AVG(d.${m.col})::numeric / ${m.div} AS value,
+            COUNT(d.${m.col}) AS n
      FROM daily_metrics d
      JOIN users u ON u.id = d.user_id
      WHERE d.day >= CURRENT_DATE - $1::int AND d.${m.col} IS NOT NULL
@@ -263,50 +248,192 @@ app.get('/compare', wrap(async (req, res) => {
     [days]
   );
 
+  const trend = await pool.query(
+    `SELECT u.display_name, d.provider, to_char(d.day, 'YYYY-MM-DD') AS day,
+            d.${m.col}::numeric / ${m.div} AS value
+     FROM daily_metrics d
+     JOIN users u ON u.id = d.user_id
+     WHERE d.day >= CURRENT_DATE - $1::int AND d.${m.col} IS NOT NULL
+     ORDER BY d.day`,
+    [days]
+  );
+
+  const latest = await pool.query(`SELECT to_char(MAX(day), 'YYYY-MM-DD') AS d FROM daily_metrics`);
+
+  // Shape the data for Chart.js
+  const label = (r) => `${r.display_name} (${r.provider === 'whoop' ? 'Whoop' : 'Oura'})`;
+  const round = (v) => Number(Number(v).toFixed(2));
+
+  const dates = [...new Set(trend.rows.map((r) => r.day))];
+  const series = {};
+  for (const r of trend.rows) {
+    (series[label(r)] ||= {})[r.day] = round(r.value);
+  }
+
+  const payload = JSON.stringify({
+    metric: m.label,
+    bar: { labels: board.rows.map(label), values: board.rows.map((r) => round(r.value)) },
+    line: {
+      labels: dates,
+      datasets: Object.entries(series).map(([name, byDay]) => ({
+        label: name,
+        data: dates.map((d) => byDay[d] ?? null),
+        spanGaps: true,
+        tension: 0.3,
+      })),
+    },
+  }).replace(/</g, '\\u003c'); // keeps names from breaking out of the <script> tag
+
   const metricLinks = Object.entries(METRICS)
     .map(([k, v]) =>
-      k === key ? `<b>${v.label}</b>` : `<a href="/compare?metric=${k}&days=${days}">${v.label}</a>`)
-    .join(' &nbsp;|&nbsp; ');
+      k === key
+        ? `<span class="pill on">${v.label}</span>`
+        : `<a class="pill" href="/compare?metric=${k}&days=${days}">${v.label}</a>`)
+    .join('');
 
   const dayLinks = [7, 14, 30]
-    .map((d) => (d === days ? `<b>${d} days</b>` : `<a href="/compare?metric=${key}&days=${d}">${d} days</a>`))
-    .join(' &nbsp;|&nbsp; ');
+    .map((d) =>
+      d === days
+        ? `<span class="pill on">${d} days</span>`
+        : `<a class="pill" href="/compare?metric=${key}&days=${d}">${d} days</a>`)
+    .join('');
 
-  const body = rows.length
-    ? rows.map((r, i) => `
-        <tr>
-          <td>${i + 1}</td>
-          <td>${esc(r.display_name)}</td>
-          <td>${r.provider === 'whoop' ? 'Whoop' : 'Oura'}</td>
-          <td><b>${m.fmt(Number(r.value))}</b></td>
-          <td>${r.n}</td>
-        </tr>`).join('')
-    : '<tr><td colspan="5">No data yet. Connect a device and click Sync on the home page.</td></tr>';
+  const tableRows = board.rows
+    .map((r, i) => `
+      <tr>
+        <td>${i + 1}</td>
+        <td>${esc(r.display_name)}</td>
+        <td>${r.provider === 'whoop' ? 'Whoop' : 'Oura'}</td>
+        <td><b>${Number(r.value).toFixed(1)}</b></td>
+        <td>${r.n}</td>
+      </tr>`)
+    .join('');
+
+  const barHeight = Math.max(160, board.rows.length * 48);
+
+  const charts = board.rows.length
+    ? `
+      <div class="card">
+        <h2>Average ${m.label}, last ${days} days</h2>
+        <p class="legend">
+          <span class="dot" style="background:#f28e2b"></span> Whoop
+          <span class="dot" style="background:#2a9d8f"></span> Oura
+        </p>
+        <div style="height:${barHeight}px"><canvas id="bar"></canvas></div>
+      </div>
+      <div class="card">
+        <h2>Daily trend</h2>
+        <div style="height:340px"><canvas id="line"></canvas></div>
+      </div>
+      <div class="card">
+        <table>
+          <tr><th>#</th><th>Name</th><th>Device</th><th>${m.label}</th><th>Days of data</th></tr>
+          ${tableRows}
+        </table>
+      </div>
+      <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+      <script>
+        var data = ${payload};
+        var whoop = '#f28e2b', oura = '#2a9d8f';
+        new Chart(document.getElementById('bar'), {
+          type: 'bar',
+          data: {
+            labels: data.bar.labels,
+            datasets: [{
+              label: data.metric,
+              data: data.bar.values,
+              backgroundColor: data.bar.labels.map(function (l) {
+                return l.endsWith('(Whoop)') ? whoop : oura;
+              }),
+              borderRadius: 6
+            }]
+          },
+          options: {
+            indexAxis: 'y',
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: { legend: { display: false } }
+          }
+        });
+        new Chart(document.getElementById('line'), {
+          type: 'line',
+          data: data.line,
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            elements: { point: { radius: 2 } },
+            scales: { y: { beginAtZero: false, title: { display: true, text: data.metric } } }
+          }
+        });
+      </script>`
+    : '<div class="card">No data yet. Connect a device and click Sync on the home page.</div>';
 
   res.send(`
+    <!doctype html>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Leaderboard</title>
     <style>
-      body { font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
-      table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
-      th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #ddd; }
-      th { background: #f5f5f5; }
-      .note { color: #666; font-size: 0.9rem; }
+      body { font-family: system-ui, sans-serif; background: #f6f7f9; color: #1a1a1a;
+             max-width: 820px; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+      h1 { margin: .5rem 0; }
+      h2 { font-size: 1.05rem; margin: 0 0 .5rem; }
+      .card { background: #fff; border-radius: 12px; padding: 1rem 1.25rem; margin: 1rem 0;
+              box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+      .pill { display: inline-block; padding: 6px 12px; margin: 0 6px 6px 0; border-radius: 999px;
+              background: #e8eaee; color: #333; text-decoration: none; font-size: .9rem; }
+      .pill.on { background: #1a1a1a; color: #fff; }
+      .legend { font-size: .85rem; color: #555; margin: 0 0 .5rem; }
+      .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin: 0 4px 0 10px; }
+      table { border-collapse: collapse; width: 100%; }
+      th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #eee; }
+      th { background: #fafafa; }
+      .note { color: #666; font-size: .85rem; }
     </style>
     <p><a href="/">&larr; Home</a></p>
     <h1>Leaderboard</h1>
-    <p>${metricLinks}</p>
-    <p>Average over the last: ${dayLinks}</p>
-    <table>
-      <tr><th>#</th><th>Name</th><th>Device</th><th>${m.label}</th><th>Days of data</th></tr>
-      ${body}
-    </table>
+    <div>${metricLinks}</div>
+    <div>${dayLinks}</div>
+    ${charts}
     <p class="note">
       ${m.higherIsBetter ? 'Higher is better.' : 'Lower is better.'}
-      Devices measure these differently: Whoop's resting HR comes from its recovery calculation, while Oura's is
-      its lowest reading during sleep, and the two sample HRV differently. Compare trends across people, and be
-      careful reading small gaps between a Whoop and an Oura user. Check "Days of data" before trusting an average.
+      Latest data: ${latest.rows[0].d || 'none yet'}.
+      Devices measure these differently: Whoop's resting HR comes from its recovery calculation, Oura's is its
+      lowest reading during sleep, and the two sample HRV differently. Compare trends across people, and be
+      careful reading small gaps between a Whoop and an Oura user.
     </p>
   `);
 }));
+
+
+
+app.get('/logout', (req, res) => {
+  res.clearCookie('uid');
+  res.redirect('/');
+});
+
+app.get('/join/:token', wrap(async (req, res) => {
+  const { rows } = await pool.query('SELECT id FROM users WHERE invite_token = $1', [
+    req.params.token,
+  ]);
+  if (!rows.length) return res.status(404).send('Invalid invite link.');
+
+  res.cookie('uid', String(rows[0].id), {
+    signed: true,
+    httpOnly: true,
+    sameSite: 'lax',
+    maxAge: 365 * 24 * 60 * 60 * 1000,
+  });
+  res.redirect('/');
+}));
+
+async function syncAll() {
+  const { rows } = await pool.query('SELECT DISTINCT user_id FROM connections');
+  for (const r of rows) {
+    const result = await syncUser(r.user_id, getAccessToken, 7);
+    console.log(`[sync] user ${r.user_id}:`, JSON.stringify(result));
+  }
+}
 
 // ---------- error handler ----------
 app.use((err, req, res, next) => {
@@ -314,4 +441,10 @@ app.use((err, req, res, next) => {
   res.status(500).send('Something went wrong. Check the server logs.');
 });
 
-app.listen(PORT, () => console.log(`Running on http://localhost:${PORT}`));
+app.listen(PORT, () => {
+  console.log(`Running on http://localhost:${PORT}`);
+  syncAll().catch(console.error); // one sync at startup
+});
+
+// Then every 6 hours
+cron.schedule('0 */6 * * *', () => syncAll().catch(console.error));
