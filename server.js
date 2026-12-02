@@ -10,7 +10,9 @@ const { getMostImproved, getStreaks } = require('./insights');
 const G = require('./groups');
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = 3000;
+const SECURE = process.env.NODE_ENV === 'production';
 
 app.use(express.urlencoded({ extended: false }));
 app.use(cookieParser(process.env.SESSION_SECRET));
@@ -160,32 +162,6 @@ app.get('/auth/:provider/callback', wrap(async (req, res) => {
   res.redirect('/');
 }));
 
-// ---------- test routes (read tokens from the database) ----------
-app.get('/whoop/test', wrap(async (req, res) => {
-  const uid = currentUserId(req);
-  const token = uid && (await getAccessToken(uid, 'whoop'));
-  if (!token) return res.redirect('/');
-  const { data } = await axios.get(`${WHOOP_API}/recovery`, {
-    headers: { Authorization: `Bearer ${token}` },
-    params: { limit: 5 },
-  });
-  res.json(data);
-}));
-
-app.get('/oura/test', wrap(async (req, res) => {
-  const uid = currentUserId(req);
-  const token = uid && (await getAccessToken(uid, 'oura'));
-  if (!token) return res.redirect('/');
-  const fmt = (d) => d.toISOString().slice(0, 10);
-  const { data } = await axios.get(`${OURA_API}/sleep`, {
-    headers: { Authorization: `Bearer ${token}` },
-    params: {
-      start_date: fmt(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)),
-      end_date: fmt(new Date()),
-    },
-  });
-  res.json(data);
-}));
 
 
 
@@ -395,6 +371,7 @@ app.get('/join/:token', wrap(async (req, res) => {
     signed: true,
     httpOnly: true,
     sameSite: 'lax',
+    secure: SECURE,
     maxAge: 365 * 24 * 60 * 60 * 1000,
   });
     const pending = req.signedCookies.pg;
@@ -988,7 +965,7 @@ app.post('/sync', wrap(async (req, res) => {
   res.redirect('/?sync=' + (failed ? 'error' : 'ok'));
 }));
 
-const COOKIE_OPTS = { signed: true, httpOnly: true, sameSite: 'lax', maxAge: 365 * 24 * 60 * 60 * 1000 };
+const COOKIE_OPTS = { signed: true, httpOnly: true, sameSite: 'lax', secure: SECURE, maxAge: 365 * 24 * 60 * 60 * 1000 };
 const NEXT_OK = new Set(['/', '/compare', '/daily']); // where the group switcher may redirect
 const baseUrl = (req) => process.env.BASE_URL || `${req.protocol}://${req.get('host')}`;
 
@@ -1030,7 +1007,7 @@ app.get('/join-group/:token', wrap(async (req, res) => {
   const uid = currentUserId(req);
   if (!uid) {
     // Remember the group, finish joining after they open their personal link
-    res.cookie('pg', req.params.token, { signed: true, httpOnly: true, sameSite: 'lax', maxAge: 60 * 60 * 1000 });
+    res.cookie('pg', req.params.token, { signed: true, httpOnly: true, sameSite: 'lax', secure: SECURE,maxAge: 60 * 60 * 1000 });
     return res.send(shell('Join a group', `
       <div class="wrap"><div class="card center">
         <h1>Almost there</h1>
