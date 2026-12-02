@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const { pool, encrypt, decrypt } = require('./db');
 const { syncUser } = require('./sync');
 const cron = require('node-cron');
+const { getMostImproved, getStreaks } = require('./insights');
 
 const app = express();
 const PORT = 3000;
@@ -741,6 +742,14 @@ const SHELL_CSS = `
   .rings { display: flex; flex-wrap: wrap; justify-content: space-around; gap: 12px; margin-top: .5rem; }
   .ring { text-align: center; }
   .ring-label { font-size: .85rem; color: #555; margin-top: 2px; }
+  .item { padding: 10px 0; border-top: 1px solid #f0f0f0; }
+  .item:first-of-type { border-top: 0; }
+  .badge { font-size: .7rem; padding: 2px 8px; border-radius: 999px; background: #e8eaee;
+           color: #333; vertical-align: middle; margin-left: 4px; font-weight: 600; }
+  .score { font-weight: 700; font-size: 1.1rem; }
+  .score.up { color: #1e7a45; }
+  .score.down { color: #a33; }
+  .streak { font-weight: 700; font-size: 1.1rem; white-space: nowrap; }
 `;
 
 function shell(title, inner) {
@@ -775,10 +784,10 @@ function scoreRings(r) {
 app.get('/', wrap(async (req, res) => {
   const uid = currentUserId(req);
   if (!uid) {
-    return res.send(shell('Wearables Compare', `
+    return res.send(shell('FITTED', `
       <div class="wrap">
         <div class="card center">
-          <h1>Wearables Compare</h1>
+          <h1>FITTED</h1>
           <p class="muted">This app is invite-only. Ask the person who invited you for your personal link.</p>
         </div>
       </div>`));
@@ -800,6 +809,44 @@ app.get('/', wrap(async (req, res) => {
      ORDER BY provider, day DESC`,
     [uid]
   );
+
+    const [improved, streaks] = await Promise.all([getMostImproved(), getStreaks()]);
+
+  const dev = (p) => (p === 'whoop' ? 'Whoop' : 'Oura');
+  const medals = ['🥇', '🥈', '🥉'];
+  const signed = (v) => (v == null ? '–' : (v > 0 ? '+' : '') + v.toFixed(1) + '%');
+
+  const improvedHtml = improved.length
+    ? improved
+        .slice(0, 3)
+        .map(
+          (r, i) => `
+          <div class="row item">
+            <div>
+              <b>${medals[i]} ${esc(r.name)}</b> <span class="badge">${dev(r.provider)}</span>
+              <div class="muted small">HRV ${signed(r.parts.hrv)} · Resting HR ${signed(r.parts.rhr)} · Sleep ${signed(r.parts.sleep)}</div>
+            </div>
+            <div class="score ${r.score >= 0 ? 'up' : 'down'}">${signed(r.score)}</div>
+          </div>`
+        )
+        .join('')
+    : '<p class="muted">Not enough data yet. This needs about a week of recent data plus 10 or more earlier days.</p>';
+
+  const streakHtml = streaks.length
+    ? [...streaks]
+        .sort((a, b) => b.sleep.current - a.sleep.current || b.tracked.current - a.tracked.current)
+        .map(
+          (s) => `
+          <div class="row item">
+            <div>
+              <b>${esc(s.name)}</b> <span class="badge">${dev(s.provider)}</span>
+              <div class="muted small">Tracked ${s.tracked.current} nights in a row · Best: ${s.sleep.best} nights of 7h+, ${s.tracked.best} tracked</div>
+            </div>
+            <div class="streak">🔥 ${s.sleep.current}<span class="small muted"> nights 7h+</span></div>
+          </div>`
+        )
+        .join('')
+    : '<p class="muted">No sleep data yet.</p>';
 
   const banner =
     req.query.sync === 'ok'
@@ -843,10 +890,10 @@ app.get('/', wrap(async (req, res) => {
       </div>`)
     .join('');
 
-  res.send(shell('Wearables Compare', `
+  res.send(shell('FITTED', `
     <div class="wrap">
       <div class="topbar">
-        <span class="brand">Wearables Compare</span>
+        <span class="brand">FITTED</span>
         <a href="/logout">Sign out</a>
       </div>
       <h1>Hi, ${esc(u.rows[0].display_name)}</h1>
@@ -858,6 +905,22 @@ app.get('/', wrap(async (req, res) => {
         ${deviceCard('oura', 'Oura', 'Readiness, sleep and activity from your Oura ring.')}
       </div>
       ${syncCard}
+            <h2 class="section">This week</h2>
+      <div class="grid">
+        <div class="card">
+          <h2>Most improved</h2>
+          ${improvedHtml}
+        </div>
+        <div class="card">
+          <h2>Sleep streaks</h2>
+          ${streakHtml}
+        </div>
+      </div>
+      <p class="muted small">
+        Most improved compares the last 7 days with each person's own previous 30, using HRV, resting HR and
+        sleep (higher HRV and sleep and lower resting HR count as better), so Whoop and Oura users are measured
+        against themselves. Streaks need the latest data to be from the last two days.
+      </p>
 
       ${glance ? `<h2 class="section">Your latest scores</h2>${glance}` : ''}
 
