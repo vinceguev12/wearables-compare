@@ -958,6 +958,7 @@ app.get('/', wrap(async (req, res) => {
 }));
 
 app.post('/sync', wrap(async (req, res) => {
+  if (process.env.DISABLE_SYNC === 'true') return res.redirect('/');
   const uid = currentUserId(req);
   if (!uid) return res.redirect('/');
   const result = await syncUser(uid, getAccessToken, 30);
@@ -1136,10 +1137,12 @@ app.use((err, req, res, next) => {
   res.status(500).send('Something went wrong. Check the server logs.');
 });
 
+const SYNC_ENABLED = process.env.DISABLE_SYNC !== 'true';
+
 app.listen(PORT, () => {
   console.log(`Running on http://localhost:${PORT}`);
-  syncAll().catch(console.error); // one sync at startup
+  console.log('Database host:', new URL(process.env.DATABASE_URL).host);
+  if (SYNC_ENABLED) syncAll().catch(console.error);
 });
 
-// Then every 6 hours
-cron.schedule('0 */6 * * *', () => syncAll().catch(console.error));
+if (SYNC_ENABLED) cron.schedule('0 */6 * * *', () => syncAll().catch(console.error));
