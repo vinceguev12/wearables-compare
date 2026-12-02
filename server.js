@@ -135,6 +135,7 @@ app.get('/', wrap(async (req, res) => {
       : '<a href="/auth/oura">Connect Oura</a>'}</p>
       <form method="POST" action="/sync"><button>Sync last 30 days</button></form>
       <p><a href="/compare">Compare everyone</a></p>
+      <p><a href="/daily">Daily comparison</a></p>
     `);
       
 }));
@@ -390,7 +391,7 @@ app.get('/compare', wrap(async (req, res) => {
       th { background: #fafafa; }
       .note { color: #666; font-size: .85rem; }
     </style>
-    <p><a href="/">&larr; Home</a></p>
+    <p><a href="/">&larr; Home</a> &nbsp;|&nbsp; <a href="/daily">Daily view</a></p>
     <h1>Leaderboard</h1>
     <div>${metricLinks}</div>
     <div>${dayLinks}</div>
@@ -434,6 +435,308 @@ async function syncAll() {
     console.log(`[sync] user ${r.user_id}:`, JSON.stringify(result));
   }
 }
+
+function shiftDay(str, n) {
+  const d = new Date(str + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+
+function validDay(str) {
+  return (
+    typeof str === 'string' &&
+    /^\d{4}-\d{2}-\d{2}$/.test(str) &&
+    !Number.isNaN(Date.parse(str + 'T00:00:00Z')) &&
+    shiftDay(str, 0) === str
+  );
+}
+
+// Band colors for recovery (Whoop) and readiness (Oura)
+function recoveryColor(provider, v) {
+  if (v == null) return '#bbb';
+  const [low, mid] = provider === 'whoop' ? [34, 67] : [70, 85];
+  return v < low ? '#d9534f' : v < mid ? '#e8b730' : '#2e9e5b';
+}
+
+// A ring gauge drawn as SVG: grey track, colored arc, number in the middle
+function ring({ value, max, label, color, display }) {
+  const r = 42;
+  const c = 2 * Math.PI * r;
+  const pct = value == null ? 0 : Math.max(0, Math.min(1, value / max));
+  const arc = pct > 0
+    ? `<circle cx="50" cy="50" r="${r}" fill="none" stroke="${color}" stroke-width="9"
+               stroke-linecap="round" stroke-dasharray="${(c * pct).toFixed(1)} ${c.toFixed(1)}"
+               transform="rotate(-90 50 50)"/>`
+    : '';
+  return `
+    <div class="ring">
+      <svg viewBox="0 0 100 100" width="110" height="110">
+        <circle cx="50" cy="50" r="${r}" fill="none" stroke="#e8eaee" stroke-width="9"/>
+        ${arc}
+        <text x="50" y="56" text-anchor="middle" font-size="20" font-weight="700" fill="#1a1a1a">${display}</text>
+      </svg>
+      <div class="ring-label">${label}</div>
+    </div>`;
+}
+
+app.get('/daily', wrap(async (req, res) => {
+  if (!currentUserId(req)) return res.redirect('/');
+
+  const key = METRICS[req.query.metric] ? req.query.metric : 'hrv';
+  const m = METRICS[key];
+
+  const latestRes = await pool.query(`SELECT to_char(MAX(day), 'YYYY-MM-DD') AS d FROM daily_metrics`);
+  const latest = latestRes.rows[0].d;
+  if (!latest) return res.send('No data yet. <a href="/">Home</a>');
+
+  const day = validDay(req.query.date) ? req.query.date : latest;
+
+  // Every metric for the chosen day (for the table)
+  const all = await pool.query(
+        `SELECT u.display_name, d.provider, d.resting_hr, d.hrv_ms,
+            d.sleep_seconds, d.deep_seconds, d.rem_seconds,
+            d.recovery_score, d.sleep_score, d.strain, d.activity_score
+     FROM daily_metrics d
+     JOIN users u ON u.id = d.user_id
+     WHERE d.day = $1::date
+     ORDER BY u.display_name, d.provider`,
+    [day]
+  );
+
+  // The selected metric for that day, plus each person's own prior-30-day average
+  const sel = await pool.query(
+    `SELECT u.display_name, d.provider,
+            d.${m.col}::numeric / ${m.div} AS value,
+            (SELECT AVG(x.${m.col}) FROM daily_metrics x
+              WHERE x.user_id = d.user_id AND x.provider = d.provider
+                AND x.day < d.day AND x.day >= d.day - 30
+                AND x.${m.col} IS NOT NULL)::numeric / ${m.div} AS baseline
+     FROM daily_metrics d
+     JOIN users u ON u.id = d.user_id
+     WHERE d.day = $1::date AND d.${m.col} IS NOT NULL`,
+    [day]
+  );
+
+  const dev = (p) => (p === 'whoop' ? 'Whoop' : 'Oura');
+  const num = (v) => (v === null || v === undefined ? null : Number(v));
+  const round = (v) => Math.round(v * 100) / 100;
+
+  const rows = sel.rows.map((r) => {
+    const value = num(r.value);
+    const base = num(r.baseline);
+    return {
+      label: `${r.display_name} (${dev(r.provider)})`,
+      provider: r.provider,
+      value,
+      pct: base ? ((value - base) / base) * 100 : null,
+    };
+  });
+
+  const byValue = [...rows].sort((a, b) => (m.higherIsBetter ? b.value - a.value : a.value - b.value));
+  const withPct = rows
+    .filter((r) => r.pct !== null)
+    .sort((a, b) => (m.higherIsBetter ? b.pct - a.pct : a.pct - b.pct));
+
+  const payload = JSON.stringify({
+    metric: m.label,
+    higherIsBetter: m.higherIsBetter,
+    raw: {
+      labels: byValue.map((r) => r.label),
+      values: byValue.map((r) => round(r.value)),
+      providers: byValue.map((r) => r.provider),
+    },
+    rel: { labels: withPct.map((r) => r.label), values: withPct.map((r) => round(r.pct)) },
+  }).replace(/</g, '\\u003c');
+
+  const hrs = (s) => (s == null ? '–' : (s / 3600).toFixed(1));
+  const f1 = (v) => (v == null ? '–' : Number(v).toFixed(1));
+    const fmtScore = (v, unit) => (v == null ? '–' : Math.round(Number(v)) + unit);
+
+  const cards = all.rows
+    .map((r) => {
+      const w = r.provider === 'whoop';
+      const rec = num(r.recovery_score);
+      const slp = num(r.sleep_score);
+      const rings = [
+        ring({
+          value: rec, max: 100,
+          label: w ? 'Recovery' : 'Readiness',
+          color: recoveryColor(r.provider, rec),
+          display: fmtScore(rec, w ? '%' : ''),
+        }),
+        ring({
+          value: slp, max: 100,
+          label: w ? 'Sleep' : 'Sleep score',
+          color: '#6c7bd9',
+          display: fmtScore(slp, w ? '%' : ''),
+        }),
+        w
+          ? ring({
+              value: num(r.strain), max: 21,
+              label: 'Strain',
+              color: '#3a86d9',
+              display: r.strain == null ? '–' : Number(r.strain).toFixed(1),
+            })
+          : ring({
+              value: num(r.activity_score), max: 100,
+              label: 'Activity',
+              color: '#3a86d9',
+              display: fmtScore(num(r.activity_score), ''),
+            }),
+      ].join('');
+      return `
+        <div class="card">
+          <h2>${esc(r.display_name)} <span class="badge">${w ? 'Whoop' : 'Oura'}</span></h2>
+          <div class="rings">${rings}</div>
+        </div>`;
+    })
+    .join('');
+
+  const ringsSection = all.rows.length
+    ? `<h2 class="section">Scores for ${day}</h2>
+       ${cards}
+       <p class="note">These are each app's own scores, calculated differently by Whoop and Oura, so
+       compare them within a device rather than across devices.</p>`
+    : '';
+
+  const tableRows = all.rows
+    .map((r) => `
+      <tr>
+        <td>${esc(r.display_name)}</td>
+        <td>${dev(r.provider)}</td>
+        <td>${f1(r.hrv_ms)}</td>
+        <td>${f1(r.resting_hr)}</td>
+        <td>${hrs(r.sleep_seconds)}</td>
+        <td>${hrs(r.deep_seconds)}</td>
+        <td>${hrs(r.rem_seconds)}</td>
+      </tr>`)
+    .join('');
+
+  const prev = shiftDay(day, -1);
+  const next = shiftDay(day, 1);
+  const nav = `
+    <a class="pill" href="/daily?date=${prev}&metric=${key}">&larr; ${prev}</a>
+    <span class="pill on">${day}</span>
+    ${day < latest ? `<a class="pill" href="/daily?date=${next}&metric=${key}">${next} &rarr;</a>` : ''}
+    ${day < latest ? `<a class="pill" href="/daily?metric=${key}">Latest</a>` : ''}`;
+
+  const metricLinks = Object.entries(METRICS)
+    .map(([k, v]) =>
+      k === key
+        ? `<span class="pill on">${v.label}</span>`
+        : `<a class="pill" href="/daily?date=${day}&metric=${k}">${v.label}</a>`)
+    .join('');
+
+  const rawHeight = Math.max(160, rows.length * 48);
+  const relHeight = Math.max(160, withPct.length * 48);
+
+  const body = rows.length
+    ? `
+      <div class="card">
+        <h2>${m.label} on ${day}</h2>
+        <p class="legend">
+          <span class="dot" style="background:#f28e2b"></span> Whoop
+          <span class="dot" style="background:#2a9d8f"></span> Oura
+        </p>
+        <div style="height:${rawHeight}px"><canvas id="raw"></canvas></div>
+      </div>
+      ${withPct.length ? `
+      <div class="card">
+        <h2>Compared with each person's own 30-day average</h2>
+        <p class="legend">
+          <span class="dot" style="background:#2e9e5b"></span> Favorable
+          <span class="dot" style="background:#d9534f"></span> Unfavorable
+        </p>
+        <div style="height:${relHeight}px"><canvas id="rel"></canvas></div>
+      </div>` : ''}
+      <div class="card">
+        <table>
+          <tr><th>Name</th><th>Device</th><th>HRV (ms)</th><th>Resting HR</th>
+              <th>Sleep (hrs)</th><th>Deep (hrs)</th><th>REM (hrs)</th></tr>
+          ${tableRows}
+        </table>
+      </div>
+      <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+      <script>
+        var data = ${payload};
+        var whoop = '#f28e2b', oura = '#2a9d8f', good = '#2e9e5b', bad = '#d9534f';
+        new Chart(document.getElementById('raw'), {
+          type: 'bar',
+          data: {
+            labels: data.raw.labels,
+            datasets: [{
+              data: data.raw.values,
+              backgroundColor: data.raw.providers.map(function (p) { return p === 'whoop' ? whoop : oura; }),
+              borderRadius: 6
+            }]
+          },
+          options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false,
+                     plugins: { legend: { display: false } } }
+        });
+        if (data.rel.labels.length) {
+          new Chart(document.getElementById('rel'), {
+            type: 'bar',
+            data: {
+              labels: data.rel.labels,
+              datasets: [{
+                data: data.rel.values,
+                backgroundColor: data.rel.values.map(function (v) {
+                  var fav = data.higherIsBetter ? v >= 0 : v <= 0;
+                  return fav ? good : bad;
+                }),
+                borderRadius: 6
+              }]
+            },
+            options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false,
+                       plugins: { legend: { display: false } },
+                       scales: { x: { title: { display: true, text: '% vs own 30-day average' } } } }
+          });
+        }
+      </script>`
+    : '<div class="card">No data for this day. Try another date.</div>';
+
+  res.send(`
+    <!doctype html>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Daily comparison</title>
+    <style>
+      body { font-family: system-ui, sans-serif; background: #f6f7f9; color: #1a1a1a;
+             max-width: 820px; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+      h1 { margin: .5rem 0; }
+      h2 { font-size: 1.05rem; margin: 0 0 .5rem; }
+      .card { background: #fff; border-radius: 12px; padding: 1rem 1.25rem; margin: 1rem 0;
+              box-shadow: 0 1px 3px rgba(0,0,0,.08); overflow-x: auto; }
+      .pill { display: inline-block; padding: 6px 12px; margin: 0 6px 6px 0; border-radius: 999px;
+              background: #e8eaee; color: #333; text-decoration: none; font-size: .9rem; }
+      .pill.on { background: #1a1a1a; color: #fff; }
+      .legend { font-size: .85rem; color: #555; margin: 0 0 .5rem; }
+      .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin: 0 4px 0 10px; }
+      table { border-collapse: collapse; width: 100%; }
+      th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #eee; white-space: nowrap; }
+      th { background: #fafafa; }
+      .note { color: #666; font-size: .85rem; }
+      .rings { display: flex; flex-wrap: wrap; justify-content: space-around; gap: 12px; }
+      .ring { text-align: center; }
+      .ring-label { font-size: .85rem; color: #555; margin-top: 2px; }
+      .badge { font-size: .7rem; padding: 2px 8px; border-radius: 999px; background: #e8eaee;
+               color: #333; vertical-align: middle; margin-left: 6px; font-weight: 600; }
+      .section { margin: 1.25rem 0 0; }
+    </style>
+    <p><a href="/">&larr; Home</a> &nbsp;|&nbsp; <a href="/compare">Multi-day leaderboard</a></p>
+    <h1>Daily comparison</h1>
+    <div>${nav}</div>
+    <div>${metricLinks}</div>
+    ${ringsSection}
+    ${body}
+    <p class="note">
+      A "day" is the day you woke up. Some people won't appear for a given day yet: Whoop scores recovery
+      after waking, and Oura data arrives when the ring syncs to the phone. The "vs own average" chart compares
+      each person with their own previous 30 days (excluding that day), which is fairer across devices than
+      comparing raw numbers. People with no history yet have no bar there.
+    </p>
+  `);
+}));
 
 // ---------- error handler ----------
 app.use((err, req, res, next) => {
