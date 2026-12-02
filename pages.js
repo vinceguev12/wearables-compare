@@ -135,14 +135,14 @@ module.exports = function registerPages(app, deps) {
 
     const streakHtml = streaks.length
       ? [...streaks]
-          .sort((a, b) => b.sleep.current - a.sleep.current || b.tracked.current - a.tracked.current)
+          .sort((a, b) => b.sleep.current - a.sleep.current || b.sleep.best - a.sleep.best)
           .map((s) => `
             <div class="row item">
               <div class="who">${avatar(s.name, idByName.get(s.name), 34)}<div>
                 <b>${esc(s.name)}</b> <span class="badge">${devName(s.provider)}</span>
-                <div class="muted small">Best: ${s.sleep.best} nights of 7h+ · tracked ${s.tracked.current} in a row</div>
+                <div class="muted small">Longest 7h+ streak: ${s.sleep.best} nights</div>
               </div></div>
-              <div class="streak">🔥 ${s.sleep.current}<span class="small muted"> nights</span></div>
+              <div class="streak">🔥 ${s.sleep.current}<span class="small muted"> nights of 7h+</span></div>
             </div>`).join('')
       : '<p class="muted">No sleep data yet.</p>';
 
