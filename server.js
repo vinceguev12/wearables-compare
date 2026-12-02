@@ -109,36 +109,7 @@ async function getAccessToken(userId, provider) {
 }
 
 // ---------- pages ----------
-app.get('/', wrap(async (req, res) => {
-  const uid = currentUserId(req);
-    if (!uid) {
-    return res.send(`
-      <h1>Wearables Compare</h1>
-      <p>This app is invite-only. Ask the person who invited you for your personal link.</p>`);
-  }
 
-  const u = await pool.query('SELECT display_name FROM users WHERE id = $1', [uid]);
-  if (!u.rows.length) {
-    res.clearCookie('uid');
-    return res.redirect('/');
-  }
-  const c = await pool.query('SELECT provider FROM connections WHERE user_id = $1', [uid]);
-  const connected = new Set(c.rows.map((r) => r.provider));
-
-  res.send(`
-    <h1>Hi, ${esc(u.rows[0].display_name)}</h1>
-    <p>Whoop: ${connected.has('whoop')
-      ? '✅ connected — <a href="/whoop/test">view data</a>'
-      : '<a href="/auth/whoop">Connect Whoop</a>'}</p>
-    <p>Oura: ${connected.has('oura')
-      ? '✅ connected — <a href="/oura/test">view data</a>'
-      : '<a href="/auth/oura">Connect Oura</a>'}</p>
-      <form method="POST" action="/sync"><button>Sync last 30 days</button></form>
-      <p><a href="/compare">Compare everyone</a></p>
-      <p><a href="/daily">Daily comparison</a></p>
-    `);
-      
-}));
 
 
 
@@ -213,12 +184,7 @@ app.get('/oura/test', wrap(async (req, res) => {
   res.json(data);
 }));
 
-app.post('/sync', wrap(async (req, res) => {
-  const uid = currentUserId(req);
-  if (!uid) return res.redirect('/');
-  const result = await syncUser(uid, getAccessToken, 30);
-  res.json(result);
-}));
+
 
 // Fixed list: column names come from here, never from user input.
 const METRICS = {
@@ -736,6 +702,179 @@ app.get('/daily', wrap(async (req, res) => {
       comparing raw numbers. People with no history yet have no bar there.
     </p>
   `);
+}));
+
+const SHELL_CSS = `
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+         background: #f6f7f9; color: #1a1a1a; }
+  .wrap { max-width: 820px; margin: 0 auto; padding: 1rem 1rem 3rem; }
+  .topbar { display: flex; justify-content: space-between; align-items: center; padding: .5rem 0 1rem; }
+  .brand { font-weight: 700; }
+  .topbar a { color: #555; font-size: .9rem; text-decoration: none; }
+  h1 { font-size: 1.8rem; margin: .25rem 0 1rem; }
+  h2 { font-size: 1.05rem; margin: 0; }
+  h2.section { margin: 1.5rem 0 .6rem; font-size: .8rem; text-transform: uppercase;
+               letter-spacing: .08em; color: #777; }
+  .card { background: #fff; border-radius: 14px; padding: 1rem 1.25rem; margin: 0 0 12px;
+          box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  .center { text-align: center; padding: 2.5rem 1.25rem; margin-top: 3rem; }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-bottom: 12px; }
+  .grid .card { margin: 0; }
+  .muted { color: #666; margin: .4rem 0 .8rem; font-size: .92rem; }
+  .small { font-size: .8rem; margin: 0; }
+  .status { font-size: .75rem; font-weight: 600; padding: 3px 10px; border-radius: 999px; }
+  .status.on { background: #e3f4ea; color: #1e7a45; }
+  .status.off { background: #eceef1; color: #666; }
+  .btn { display: inline-block; padding: 9px 16px; border: 0; border-radius: 10px; background: #1a1a1a;
+         color: #fff; font: inherit; font-size: .92rem; text-decoration: none; cursor: pointer; }
+  .btn.secondary { background: #e8eaee; color: #222; }
+  .banner { padding: 10px 14px; border-radius: 10px; margin-bottom: 12px; font-size: .92rem; }
+  .banner.ok { background: #e3f4ea; color: #1e7a45; }
+  .banner.err { background: #fdeaea; color: #a33; }
+  .tile { display: block; background: #fff; border-radius: 14px; padding: 1rem 1.25rem;
+          text-decoration: none; color: inherit; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  .tile b { display: block; margin-bottom: .25rem; }
+  .tile span { color: #666; font-size: .9rem; }
+  .tile:hover { box-shadow: 0 2px 8px rgba(0,0,0,.14); }
+  .rings { display: flex; flex-wrap: wrap; justify-content: space-around; gap: 12px; margin-top: .5rem; }
+  .ring { text-align: center; }
+  .ring-label { font-size: .85rem; color: #555; margin-top: 2px; }
+`;
+
+function shell(title, inner) {
+  return `<!doctype html>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>${esc(title)}</title>
+    <style>${SHELL_CSS}</style>
+    ${inner}`;
+}
+
+// The three rings for one device's day (same layout as the daily page)
+function scoreRings(r) {
+  const w = r.provider === 'whoop';
+  const n = (v) => (v == null ? null : Number(v));
+  const show = (v, unit) => (v == null ? '–' : Math.round(Number(v)) + unit);
+  const rec = n(r.recovery_score);
+  const slp = n(r.sleep_score);
+  return [
+    ring({ value: rec, max: 100, label: w ? 'Recovery' : 'Readiness',
+           color: recoveryColor(r.provider, rec), display: show(rec, w ? '%' : '') }),
+    ring({ value: slp, max: 100, label: w ? 'Sleep' : 'Sleep score',
+           color: '#6c7bd9', display: show(slp, w ? '%' : '') }),
+    w
+      ? ring({ value: n(r.strain), max: 21, label: 'Strain', color: '#3a86d9',
+               display: r.strain == null ? '–' : Number(r.strain).toFixed(1) })
+      : ring({ value: n(r.activity_score), max: 100, label: 'Activity', color: '#3a86d9',
+               display: show(n(r.activity_score), '') }),
+  ].join('');
+}
+
+app.get('/', wrap(async (req, res) => {
+  const uid = currentUserId(req);
+  if (!uid) {
+    return res.send(shell('Wearables Compare', `
+      <div class="wrap">
+        <div class="card center">
+          <h1>Wearables Compare</h1>
+          <p class="muted">This app is invite-only. Ask the person who invited you for your personal link.</p>
+        </div>
+      </div>`));
+  }
+
+  const u = await pool.query('SELECT display_name FROM users WHERE id = $1', [uid]);
+  if (!u.rows.length) {
+    res.clearCookie('uid');
+    return res.redirect('/');
+  }
+
+  const c = await pool.query('SELECT provider FROM connections WHERE user_id = $1', [uid]);
+  const connected = new Set(c.rows.map((r) => r.provider));
+
+  const latest = await pool.query(
+    `SELECT DISTINCT ON (provider) provider, to_char(day, 'YYYY-MM-DD') AS day,
+            recovery_score, sleep_score, strain, activity_score
+     FROM daily_metrics WHERE user_id = $1
+     ORDER BY provider, day DESC`,
+    [uid]
+  );
+
+  const banner =
+    req.query.sync === 'ok'
+      ? '<div class="banner ok">Sync complete.</div>'
+      : req.query.sync === 'error'
+      ? '<div class="banner err">Sync finished with errors. If a device keeps failing, reconnect it below.</div>'
+      : '';
+
+  const deviceCard = (key, name, blurb) => `
+    <div class="card">
+      <div class="row">
+        <h2>${name}</h2>
+        <span class="status ${connected.has(key) ? 'on' : 'off'}">
+          ${connected.has(key) ? 'Connected' : 'Not connected'}
+        </span>
+      </div>
+      <p class="muted">${blurb}</p>
+      <a class="btn ${connected.has(key) ? 'secondary' : ''}" href="/auth/${key}">
+        ${connected.has(key) ? 'Reconnect' : 'Connect ' + name}
+      </a>
+    </div>`;
+
+  const syncCard = connected.size
+    ? `<div class="card row">
+         <div>
+           <h2>Sync data</h2>
+           <p class="muted" style="margin-bottom:0">Data also syncs automatically every 6 hours.</p>
+         </div>
+         <form method="POST" action="/sync"><button class="btn">Sync last 30 days</button></form>
+       </div>`
+    : '';
+
+  const glance = latest.rows
+    .map((r) => `
+      <div class="card">
+        <div class="row">
+          <h2>${r.provider === 'whoop' ? 'Whoop' : 'Oura'}</h2>
+          <span class="muted small">Latest data: ${r.day}</span>
+        </div>
+        <div class="rings">${scoreRings(r)}</div>
+      </div>`)
+    .join('');
+
+  res.send(shell('Wearables Compare', `
+    <div class="wrap">
+      <div class="topbar">
+        <span class="brand">Wearables Compare</span>
+        <a href="/logout">Sign out</a>
+      </div>
+      <h1>Hi, ${esc(u.rows[0].display_name)}</h1>
+      ${banner}
+
+      <h2 class="section">Your devices</h2>
+      <div class="grid">
+        ${deviceCard('whoop', 'Whoop', 'Recovery, strain and sleep from your Whoop.')}
+        ${deviceCard('oura', 'Oura', 'Readiness, sleep and activity from your Oura ring.')}
+      </div>
+      ${syncCard}
+
+      ${glance ? `<h2 class="section">Your latest scores</h2>${glance}` : ''}
+
+      <h2 class="section">Compare</h2>
+      <div class="grid">
+        <a class="tile" href="/daily"><b>Daily comparison</b><span>Everyone's scores and stats for a single day</span></a>
+        <a class="tile" href="/compare"><b>Leaderboard</b><span>Averages and trends over 7, 14, or 30 days</span></a>
+      </div>
+    </div>`));
+}));
+
+app.post('/sync', wrap(async (req, res) => {
+  const uid = currentUserId(req);
+  if (!uid) return res.redirect('/');
+  const result = await syncUser(uid, getAccessToken, 30);
+  const failed = Object.values(result).some((v) => String(v).startsWith('error'));
+  res.redirect('/?sync=' + (failed ? 'error' : 'ok'));
 }));
 
 // ---------- error handler ----------
